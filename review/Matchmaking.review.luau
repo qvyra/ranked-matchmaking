@@ -1,9 +1,11 @@
+-- Connected Discord-GitHub
+
+
 --[[
 	Matchmaking review
 
-	All the matchmaking scripts in one place so they're easier to read through. Nothing requires this
-	and the notes only live here, not in the actual scripts. It shows red in the editor since it's a
-	bunch of modules stuck together.
+	The server side of the matchmaking in one place so it's easier to read through. Nothing requires
+	this and the notes only live here, not in the actual scripts.
 
 	Credits
 	- Packet: Suphi Kaner. The module has no author line, matched it to the DevForum release
@@ -15,13 +17,15 @@
 
 	How a queue goes
 	Play fires EnterQueue and the request stays open. The player goes into the Queue map, the server
-	holding the lock groups players, and each group is written to the Matchmaker map. Every server reads
-	that map, tells its own players and sends them over to the Match place.
+	holding the lock groups players, and each group is written to the Matchmaker map along with a demo
+	result. Every server reads that map, tells its own players, saves their new ratings and sends them
+	over to the Match place.
 
 	Not in here: Server, ServiceManager, DataManager, DataComponent, DataTemplate, DataSchema, Proxify,
-	CountryRegions, InterfaceController and the Client script. They're the framework around it.
+	CountryRegions and InterfaceController, which are the framework around it, and the client side
+	(MemoryCache, the RankedQueue UI and the Client script).
 
-	1327 countable lines here, 1735 in the whole system.
+	914 countable lines here, 1788 in the whole system.
 ]]
 
 -- ======================== START: ReplicatedStorage.Shared.MemoryConfig.RankedConfig (ModuleScript) ========================
@@ -235,7 +239,7 @@ local function newVolatility(sigma: number, phi: number, variance: number, delta
 	return math.exp(lower / 2)
 end
 
--- One rating period for one player. Not called yet since there are no match results.
+-- One rating period for one player. updateTeams calls it once for each player in a match.
 function Glicko2.update(player: rating_Type, results: { result_Type }): rating_Type
 	local mu, phi = toGlicko2(player.Rating, player.RD)
 	local sigma = player.Volatility
@@ -300,7 +304,8 @@ function Glicko2.winChance(teamA: { rating_Type }, teamB: { rating_Type }): numb
 	return expected(muA, muB, math.sqrt(phiA ^ 2 + phiB ^ 2))
 end
 
--- Each player is rated as one game against the other team's composite. Unused for now, same as update.
+-- Each player is rated as one game against the other team's composite. Runs when the Matchmaker applies a
+-- match result.
 function Glicko2.updateTeams(teamA: { rating_Type }, teamB: { rating_Type }, scoreA: number): ({ rating_Type }, { rating_Type })
 	local compositeA, compositeB = Glicko2.composite(teamA), Glicko2.composite(teamB)
 	local newA: { rating_Type }, newB: { rating_Type } = {}, {}
@@ -315,6 +320,27 @@ end
 
 return Glicko2
 -- ======================== END: ServerScriptService.Common.Glicko2 ========================
+
+-- ======================== START: ServerScriptService.Common.Retry (ModuleScript) ========================
+--!strict
+--- Retry helper
+
+--//Functions
+-- Retries fn with a growing wait, since MemoryStore and web calls fail now and then.
+local function retry<T>(label: string, attempts: number, fn: () -> T): T?
+	for i = 1, attempts do
+		local success, result = pcall(fn)
+		if success then
+			return result
+		end
+		warn(`{label} attempt {i} failed:`, result)
+		task.wait(0.5 * i)
+	end
+	return nil
+end
+
+return retry
+-- ======================== END: ServerScriptService.Common.Retry ========================
 
 -- ======================== START: ServerScriptService.Services.DataManager.Handler.RankedDataService (ModuleScript) ========================
 --!strict
@@ -421,8 +447,19 @@ export type map_Type = {
 	WaitTime: number,
 	NextPoll: number,
 	Busy: boolean,
-	SetAsync: (self: map_Type, key: string | number, value: any, expiration: number, sortKey: (string | number)?) -> boolean,
-	UpdateAsync: (self: map_Type, key: string | number, transformFunction: (any, any) -> any, expiration: number) -> any,
+	SetAsync: (
+		self: map_Type,
+		key: string | number,
+		value: any,
+		expiration: number,
+		sortKey: (string | number)?
+	) -> boolean,
+	UpdateAsync: (
+		self: map_Type,
+		key: string | number,
+		transformFunction: (any, any) -> any,
+		expiration: number
+	) -> any,
 	RemoveAsync: (self: map_Type, key: string | number) -> (),
 	GetRangeAsync: (self: map_Type, direction: Enum.SortDirection, count: number) -> memory_Type,
 }
@@ -464,13 +501,24 @@ local function proxifyMap(name: string): map_Type
 	proxy.Busy = false
 
 	-- MemoryStore keys have to be strings and UserIds come in as numbers.
-	function proxy.SetAsync(_: map_Type, key: string | number, value: any, expiration: number, sortKey: (string | number)?): boolean
+	function proxy.SetAsync(
+		_: map_Type,
+		key: string | number,
+		value: any,
+		expiration: number,
+		sortKey: (string | number)?
+	): boolean
 		local result = map:SetAsync(tostring(key), value, expiration, sortKey)
 		publishHelper()
 		return result
 	end
 
-	function proxy.UpdateAsync(_: map_Type, key: string | number, transformFunction: (any, any) -> any, expiration: number): any
+	function proxy.UpdateAsync(
+		_: map_Type,
+		key: string | number,
+		transformFunction: (any, any) -> any,
+		expiration: number
+	): any
 		local result = map:UpdateAsync(tostring(key), transformFunction, expiration)
 		publishHelper()
 		return result
@@ -641,6 +689,7 @@ local MemoryStoreService = game:GetService("MemoryStoreService")
 local Promise = require(ReplicatedStorage.Packages.Promise) :: any
 local DataComponent = require(ServerScriptService.Components.DataComponent)
 local Glicko2 = require(ServerScriptService.Common.Glicko2)
+local retry = require(ServerScriptService.Common.Retry)
 local MemoryManager = require(ServerScriptService.Services.MemoryManager)
 local PacketInfo = require(ReplicatedStorage.Shared.PacketInfo)
 local MemoryConfig = require(ReplicatedStorage.Shared.MemoryConfig)
@@ -674,6 +723,7 @@ export type memoryEntry_Type = {
 export type matchPlayer_Type = {
 	ID: number,
 	Info: entry_Type,
+	Team: number,
 }
 -- regions feeds the first pass, everyone feeds the fallback passes.
 type bucket_Type = {
@@ -688,34 +738,18 @@ export type class_Type = {
 export type handler_Type = typeof(setmetatable({} :: class_Type, handler))
 
 --//Functions
--- MemoryStore calls fail now and then (throttling, short outages), so these retry with a growing wait instead
--- of dropping the player on one bad request.
+-- Both go through Retry, so one failed MemoryStore call doesn't drop the player from the queue.
 local function safeUpdate(map: MemoryManager.map_Type, key: number | string, transform: (any) -> any, expiration: number): any
-	for i = 1, MemoryConfig.Queue.max_retries do
-		local success, result = pcall(function(): any
-			return map:UpdateAsync(key, transform, expiration)
-		end)
-		if success then
-			return result
-		end
-		warn(`UpdateAsync attempt {i} failed:`, result)
-		task.wait(0.5 * i)
-	end
-	return nil
+	return retry("UpdateAsync", MemoryConfig.Queue.max_retries, function(): any
+		return map:UpdateAsync(key, transform, expiration)
+	end)
 end
 
 local function safeRemove(map: MemoryManager.map_Type, key: number | string): boolean
-	for i = 1, MemoryConfig.Queue.max_retries do
-		local success, result = pcall(function()
-			map:RemoveAsync(key)
-		end)
-		if success then
-			return true
-		end
-		warn(`RemoveAsync attempt {i} failed:`, result)
-		task.wait(0.5 * i)
-	end
-	return false
+	return retry("RemoveAsync", MemoryConfig.Queue.max_retries, function(): boolean
+		map:RemoveAsync(key)
+		return true
+	end) or false
 end
 
 -- Every server reads the same Queue map. Without a lock each one would group the same players at the same
@@ -768,6 +802,12 @@ local function getMatchWindow(playerData: entry_Type): number
 	return math.min(size, window.max)
 end
 
+-- Team 1 or 2 from a player's place in the rating-sorted group. splitTeams and the match info both use it, so
+-- the Matchmaker rates the same teams that passed the win chance check.
+local function getTeam(index: number): number
+	return if index % 4 == 1 or index % 4 == 0 then 1 else 2
+end
+
 -- Snake order (A B B A A B) on a rating-sorted group gives closer team averages than top half against bottom
 -- half.
 local function splitTeams(players: { memoryEntry_Type }): ({ Glicko2.rating_Type }, { Glicko2.rating_Type })
@@ -778,7 +818,7 @@ local function splitTeams(players: { memoryEntry_Type }): ({ Glicko2.rating_Type
 			RD = player.value.RD,
 			Volatility = player.value.Volatility,
 		}
-		if i % 4 == 1 or i % 4 == 0 then
+		if getTeam(i) == 1 then
 			table.insert(teamA, rating)
 		else
 			table.insert(teamB, rating)
@@ -921,10 +961,11 @@ function handler.init(self: handler_Type)
 
 		for _, group in pairs(groups) do
 			local info: { matchPlayer_Type } = {}
-			for _, entry in pairs(group) do
+			for i, entry in ipairs(group) do
 				table.insert(info, {
 					ID = tonumber(entry.key) :: number,
 					Info = entry.value,
+					Team = getTeam(i),
 				})
 			end
 
@@ -1055,6 +1096,9 @@ local RunService = game:GetService("RunService")
 --//Modules
 local Signal = require(ReplicatedStorage.Packages.Signal) :: any
 local MemoryManager = require(ServerScriptService.Services.MemoryManager)
+local DataComponent = require(ServerScriptService.Components.DataComponent)
+local Glicko2 = require(ServerScriptService.Common.Glicko2)
+local retry = require(ServerScriptService.Common.Retry)
 local MemoryConfig = require(ReplicatedStorage.Shared.MemoryConfig)
 local Queue = require(script.Parent.Queue)
 
@@ -1075,6 +1119,9 @@ export type match_Type = {
 	},
 	ReservedCode: string?,
 	EntryTime: number,
+	-- Demo result, since the Match place is empty and nothing reports a winner. 1 means team 1 won, 0 means
+	-- team 2 won. It's drawn once when the match is written, so every server applies the same one.
+	Result: number,
 }
 export type class_Type = {
 	manager: any,
@@ -1087,46 +1134,70 @@ export type handler_Type = typeof(setmetatable({} :: class_Type, handler))
 
 --//Functions
 local function safeUpdate(map: MemoryManager.map_Type, key: number | string, transform: (any) -> any, expiration: number): any
-	for i = 1, MemoryConfig.Matchmaking.max_retries do
-		local success, result = pcall(function(): any
-			return map:UpdateAsync(key, transform, expiration)
-		end)
-		if success then
-			return result
-		end
-		warn(`UpdateAsync attempt {i} failed:`, result)
-		task.wait(0.5 * i)
-	end
-	return nil
+	return retry("UpdateAsync", MemoryConfig.Matchmaking.max_retries, function(): any
+		return map:UpdateAsync(key, transform, expiration)
+	end)
 end
 
 local function safeRemove(map: MemoryManager.map_Type, key: number | string): boolean
-	for i = 1, MemoryConfig.Matchmaking.max_retries do
-		local success, result = pcall(function()
-			map:RemoveAsync(key)
-		end)
-		if success then
-			return true
-		end
-		warn(`RemoveAsync attempt {i} failed:`, result)
-		task.wait(0.5 * i)
-	end
-	return false
+	return retry("RemoveAsync", MemoryConfig.Matchmaking.max_retries, function(): boolean
+		map:RemoveAsync(key)
+		return true
+	end) or false
 end
 
 -- Web call, retried the same way as the MemoryStore ones.
 local function reserveServer(): string?
-	for i = 1, MemoryConfig.Matchmaking.max_retries do
-		local success, result = pcall(function(): string
-			return TeleportService:ReserveServerAsync(MemoryConfig.Matchmaking.teleport_place_id)
-		end)
-		if success then
-			return result
+	return retry("ReserveServerAsync", MemoryConfig.Matchmaking.max_retries, function(): string
+		return TeleportService:ReserveServerAsync(MemoryConfig.Matchmaking.teleport_place_id)
+	end)
+end
+
+local function splitTeams(players: { Queue.matchPlayer_Type }): ({ Queue.matchPlayer_Type }, { Queue.matchPlayer_Type })
+	local teamA, teamB = {}, {}
+	for _, player in pairs(players) do
+		if player.Team == 1 then
+			table.insert(teamA, player)
+		else
+			table.insert(teamB, player)
 		end
-		warn(`ReserveServerAsync attempt {i} failed:`, result)
-		task.wait(0.5 * i)
 	end
-	return nil
+	return teamA, teamB
+end
+
+local function getRatings(team: { Queue.matchPlayer_Type }): { Glicko2.rating_Type }
+	local ratings = {}
+	for i, player in pairs(team) do
+		ratings[i] = {
+			Rating = player.Info.Rating,
+			RD = player.Info.RD,
+			Volatility = player.Info.Volatility,
+		}
+	end
+	return ratings
+end
+
+-- Only players on this server have a profile here. set goes through the profile proxy, so leaderstats update
+-- straight away.
+local function saveRatings(team: { Queue.matchPlayer_Type }, ratings: { Glicko2.rating_Type })
+	for i, player in pairs(team) do
+		local playerInstance = Players:GetPlayerByUserId(player.ID)
+		local playerData = playerInstance and DataComponent.getInstance(playerInstance)
+		if playerData then
+			playerData:set("Rating", ratings[i].Rating)
+			playerData:set("RD", ratings[i].RD)
+			playerData:set("Volatility", ratings[i].Volatility)
+		end
+	end
+end
+
+-- Called once per match on each server, right after it's marked as notified. Each server saves its own
+-- players, so everyone is updated once.
+local function applyResult(match: match_Type)
+	local teamA, teamB = splitTeams(match.Players)
+	local newA, newB = Glicko2.updateTeams(getRatings(teamA), getRatings(teamB), match.Result)
+	saveRatings(teamA, newA)
+	saveRatings(teamB, newB)
 end
 
 -- Each server teleports its own players, a match can span several servers.
@@ -1177,6 +1248,7 @@ function handler.init(self: handler_Type)
 				continue
 			end
 			self.notified[key] = true
+			applyResult(match)
 
 			for _, player in pairs(match.Players) do
 				local playerInstance = Players:GetPlayerByUserId(player.ID)
@@ -1234,6 +1306,10 @@ function handler.matchPlayers(self: handler_Type, players: { Queue.matchPlayer_T
 	end
 	table.sort(ids)
 
+	local teamA, teamB = splitTeams(players)
+	-- Team 1 wins the demo result with the chance the ratings give it, so upsets still happen.
+	local chance = Glicko2.winChance(getRatings(teamA), getRatings(teamB))
+
 	local memoryTemplate: match_Type = {
 		Players = players,
 		Completion = {
@@ -1242,6 +1318,7 @@ function handler.matchPlayers(self: handler_Type, players: { Queue.matchPlayer_T
 		},
 		ReservedCode = reservedCode,
 		EntryTime = os.time(),
+		Result = if math.random() < chance then 1 else 0,
 	}
 	-- Sorted so join order doesn't matter, and timed so the same players matched again later don't land on
 	-- their old entry.
@@ -1284,660 +1361,3 @@ end
 
 return handler
 -- ======================== END: ServerScriptService.Services.MemoryManager.Handler.Matchmaker ========================
-
--- ======================== START: ReplicatedStorage.Controllers.MemoryCache (ModuleScript) ========================
---!strict
---- User interface controller to load and handle all the ui's
-
---//Services
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-
---//Modules
-local Signal = require(ReplicatedStorage.Packages.Signal) :: any
-local PacketInfo = require(ReplicatedStorage.Shared.PacketInfo)
-
---//Packets
-local UpdatePacket = PacketInfo.Memory.UpdatePacket
-
---//Variables
-local MemoryCache = {}
-MemoryCache.__index = MemoryCache
-MemoryCache.Instance = nil :: any
-
---//Types
-export type memory_Type = { { key: string, value: any } }
-export type class_Type = {
-	signals: { [string]: any },
-	memoryReplicas: { [string]: memory_Type },
-}
-export type controller_Type = typeof(setmetatable({} :: class_Type, MemoryCache))
-
---//Functions
-
---- Function to create a new memory cache controller class that replicate memory automatically from the server for easier client-use
-function MemoryCache.new(): controller_Type
-	local self = setmetatable({} :: class_Type, MemoryCache)
-
-	self.signals = {}
-	self.memoryReplicas = {}
-
-	MemoryCache.Instance = self
-	return self
-end
-
---- Function to initialize memory caching
-function MemoryCache.init(self: controller_Type)
-	-- Keeps the latest copy per map. The signal fires with the data now, it used to fire with nothing and
-	-- listeners had to look it up.
-	UpdatePacket.OnClientEvent:Connect(function(replicaName: string, memory: memory_Type)
-		self.memoryReplicas[replicaName] = memory
-
-		if self.signals[replicaName] then
-			self.signals[replicaName]:Fire(memory)
-		end
-	end)
-end
-
---- Function that returns a signal that fires on each memory update of said replica name
---- @param replicaName string The name of the memory store map replica
-function MemoryCache.onMemoryUpdate(self: controller_Type, replicaName: string): any
-	if not self.signals[replicaName] then
-		self.signals[replicaName] = Signal.new()
-	end
-	return self.signals[replicaName]
-end
-
---- Function that destroys a pre-made memory update signal of said replica name
---- @param replicaName string The name of the memory store map replica
-function MemoryCache.clearSignal(self: controller_Type, replicaName: string)
-	if self.signals[replicaName] then
-		self.signals[replicaName]:Destroy()
-		self.signals[replicaName] = nil
-	end
-end
-
---- Function that returns a specific replica given its name
---- @param replicaName string The name of the memory store map replica
-function MemoryCache.getReplica(self: controller_Type, replicaName: string): memory_Type?
-	return self.memoryReplicas[replicaName]
-end
-
---- Function that returns the whole metatable
-function MemoryCache.getInstance(): controller_Type
-	return MemoryCache.Instance
-end
-
-return MemoryCache
--- ======================== END: ReplicatedStorage.Controllers.MemoryCache ========================
-
--- ======================== START: ReplicatedStorage.Controllers.InterfaceController.Interfaces.RankedQueue (ModuleScript) ========================
---!strict
---- Ranking system handler
-
---//Services
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local Players = game:GetService("Players")
-
---//Modules
-local Janitor = require(ReplicatedStorage.Packages.Janitor) :: any
-local QueueHandler = require(script.Handlers.QueueHandler)
-local MonitoringHandler = require(script.Handlers.MonitoringHandler)
-local NotificationHandler = require(script.Handlers.NotificationHandler)
-local QueueConfig = require(script.Config.QueueConfig)
-local Types = require(script.Types)
-
---//Variables
-local player = Players.LocalPlayer
-local handler = {}
-handler.__index = handler
-handler.Instance = nil :: any
-
---//Types
-export type class_Type = {
-	janitor: any,
-	instances: Types.instances_Type,
-}
-export type handler_Type = typeof(setmetatable({} :: class_Type, handler))
-
---//Functions
--- WaitForChild along a dotted path, the HUD may not have replicated yet.
-local function find(parent: Instance, path: string): Instance
-	local current = parent
-	for _, name in pairs(string.split(path, ".")) do
-		current = current:WaitForChild(name)
-	end
-	return current
-end
-
---- Function for singleton use
-function handler.new(): handler_Type
-	local self = setmetatable({} :: class_Type, handler)
-	local gui = find(player, "PlayerGui.HUD") :: ScreenGui
-
-	self.janitor = Janitor.new()
-	-- All UI lookups live here, so a HUD layout change only touches these paths.
-	self.instances = {
-		gui = gui,
-		frames = {
-			in_queue = find(gui, "Top.Holder.MatchMakingPopout") :: Frame,
-			match_found = find(gui, "Center.MatchFoundFrame") :: Frame,
-			monitoring = {
-				menu = find(gui, "Center.MonitoringMenu") :: Frame,
-				search_box = find(gui, "Center.MonitoringMenu.SearchBox.TextBox") :: TextBox,
-				scrolling_frame = find(gui, "Center.MonitoringMenu.List.List") :: ScrollingFrame,
-			},
-		},
-		buttons = {
-			queue = {
-				join = find(gui, "Bottom.Holder.Play") :: GuiButton,
-				cancel = find(gui, "Top.Holder.MatchMakingPopout.Cancel") :: GuiButton,
-			},
-			monitoring = {
-				open = find(gui, "Bottom.Holder.MonitoringButton") :: GuiButton,
-				close = find(gui, "Center.MonitoringMenu.Close") :: GuiButton,
-			},
-		},
-	}
-
-	handler.Instance = self
-	return self
-end
-
-function handler.init(self: handler_Type)
-	local instances = self.instances
-	local queueName = QueueConfig.default_type
-
-	-- The monitoring menu is left visible in StarterGui for editing, so everything is hidden here.
-	instances.frames.in_queue.Visible = false
-	instances.frames.match_found.Visible = false
-	instances.frames.monitoring.menu.Visible = false
-
-	-- Each handler gets its own janitor, added to the main one so destroy cleans up everything.
-	QueueHandler.init(self.janitor:Add(Janitor.new()), instances)
-	MonitoringHandler.init(self.janitor:Add(Janitor.new()), instances)
-	NotificationHandler.init(self.janitor:Add(Janitor.new()), instances)
-
-	-- Activated covers mouse, touch and gamepad.
-	self.janitor:Add(instances.buttons.queue.join.Activated:Connect(function()
-		QueueHandler.joinQueue(QueueConfig.getMatchType(queueName), queueName)
-	end))
-	self.janitor:Add(instances.buttons.queue.cancel.Activated:Connect(function()
-		QueueHandler.leaveQueue()
-	end))
-	self.janitor:Add(instances.buttons.monitoring.open.Activated:Connect(function()
-		if instances.frames.monitoring.menu.Visible then
-			MonitoringHandler.unrender()
-		else
-			MonitoringHandler.render()
-		end
-	end))
-	self.janitor:Add(instances.buttons.monitoring.close.Activated:Connect(function()
-		MonitoringHandler.unrender()
-	end))
-	self.janitor:Add(instances.frames.monitoring.search_box:GetPropertyChangedSignal("Text"):Connect(function()
-		MonitoringHandler.filter(instances.frames.monitoring.search_box.Text)
-	end))
-end
-
-function handler.destroy(self: handler_Type)
-	self.janitor:Destroy()
-end
-
---- Function that returns the whole metatable
-function handler.getInstance(): handler_Type
-	return handler.Instance
-end
-
-return handler
--- ======================== END: ReplicatedStorage.Controllers.InterfaceController.Interfaces.RankedQueue ========================
-
--- ======================== START: ReplicatedStorage.Controllers.InterfaceController.Interfaces.RankedQueue.Types (ModuleScript) ========================
---!strict
-export type entry_Type = {
-	key: string,
-	value: {
-		Type: number,
-		Region: string,
-		Rating: number,
-		RD: number,
-		Volatility: number,
-		JoinTime: number,
-	},
-}
-
--- static columns are filled once when the row is made, the rest update every second.
-export type rendermap_Type = {
-	static: boolean,
-	method: (entry: entry_Type) -> any,
-}
-
-export type instances_Type = {
-	gui: ScreenGui,
-	frames: {
-		in_queue: Frame,
-		match_found: Frame,
-		monitoring: {
-			menu: Frame,
-			search_box: TextBox,
-			scrolling_frame: ScrollingFrame,
-		},
-	},
-	buttons: {
-		queue: {
-			join: GuiButton,
-			cancel: GuiButton,
-		},
-		monitoring: {
-			open: GuiButton,
-			close: GuiButton,
-		},
-	},
-}
-
-return {}
--- ======================== END: ReplicatedStorage.Controllers.InterfaceController.Interfaces.RankedQueue.Types ========================
-
--- ======================== START: ReplicatedStorage.Controllers.InterfaceController.Interfaces.RankedQueue.Config.QueueConfig (ModuleScript) ========================
---!strict
---//Variables
-local config = {}
-
-config.default_type = "1v1"
-config._matchTypes = {
-	["1v1"] = 1,
-	["2v2"] = 2,
-	["3v3"] = 3,
-} :: { [string]: number }
-
---//Functions
-
-function config.getMatchTypes(): { [string]: number }
-	return config._matchTypes
-end
-
--- Defaults to 1v1. Used to return the whole table.
-function config.getMatchType(matchName: string): number
-	return config._matchTypes[matchName] or 1
-end
-
-return config
--- ======================== END: ReplicatedStorage.Controllers.InterfaceController.Interfaces.RankedQueue.Config.QueueConfig ========================
-
--- ======================== START: ReplicatedStorage.Controllers.InterfaceController.Interfaces.RankedQueue.Config.NotificationConfig (ModuleScript) ========================
---!strict
---//Variables
-local config = {}
-
-config.notificationTimeout = 10 -- seconds
-config.messages = {
-	match_found = "MATCH FOUND",
-	no_match = "NO MATCH FOUND",
-}
-
-return config
--- ======================== END: ReplicatedStorage.Controllers.InterfaceController.Interfaces.RankedQueue.Config.NotificationConfig ========================
-
--- ======================== START: ReplicatedStorage.Controllers.InterfaceController.Interfaces.RankedQueue.Config.MonitoringConfig (ModuleScript) ========================
---!strict
---//Services
-local Players = game:GetService("Players")
-
---//Modules
-local Types = require(script.Parent.Parent.Types)
-
---//Variables
-local config = {}
-
--- Keys match the label names in the QueueEntry template.
-config._rendermaps = {
-	queue = {
-		-- Name and thumbnail lookups are web calls, so they're pcalled and fall back to the id.
-		Username = {
-			static = true,
-			method = function(entry: Types.entry_Type): any
-				local success, name = pcall(function(): string
-					return Players:GetNameFromUserIdAsync(tonumber(entry.key) :: number)
-				end)
-				return if success then name else entry.key
-			end,
-		},
-		UserID = {
-			static = true,
-			method = function(entry: Types.entry_Type): any
-				return entry.key
-			end,
-		},
-		ImageLabel = {
-			static = true,
-			method = function(entry: Types.entry_Type): any
-				local success, thumbnail = pcall(function(): string
-					return Players:GetUserThumbnailAsync(tonumber(entry.key) :: number, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100)
-				end)
-				return if success then thumbnail else ""
-			end,
-		},
-		Rating = {
-			static = true,
-			method = function(entry: Types.entry_Type): any
-				return tostring(math.round(entry.value.Rating))
-			end,
-		},
-		RD = {
-			static = true,
-			method = function(entry: Types.entry_Type): any
-				return tostring(math.round(entry.value.RD))
-			end,
-		},
-		Volatility = {
-			static = true,
-			method = function(entry: Types.entry_Type): any
-				return string.format("%.3f", entry.value.Volatility)
-			end,
-		},
-		Region = {
-			static = true,
-			method = function(entry: Types.entry_Type): any
-				return entry.value.Region
-			end,
-		},
-		JoinTime = {
-			static = false,
-			method = function(entry: Types.entry_Type): any
-				return tostring(os.time() - entry.value.JoinTime)
-			end,
-		},
-	},
-} :: { [string]: { [string]: Types.rendermap_Type } }
-
---//Functions
-
-function config.getRendermap(): { [string]: { [string]: Types.rendermap_Type } }
-	return config._rendermaps
-end
-
-return config
--- ======================== END: ReplicatedStorage.Controllers.InterfaceController.Interfaces.RankedQueue.Config.MonitoringConfig ========================
-
--- ======================== START: ReplicatedStorage.Controllers.InterfaceController.Interfaces.RankedQueue.Handlers.QueueHandler (ModuleScript) ========================
---!strict
---//Services
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-
---//Modules
-local PacketInfo = require(ReplicatedStorage.Shared.PacketInfo)
-local NotificationHandler = require(script.Parent.NotificationHandler)
-local NotificationConfig = require(script.Parent.Parent.Config.NotificationConfig)
-local Types = require(script.Parent.Parent.Types)
-
---//Packets
-local EnterQueuePacket = PacketInfo.RankedSystem.EnterQueue
-local LeaveQueuePacket = PacketInfo.RankedSystem.LeaveQueue
-
---//Variables
-local handler = {}
-handler.janitor = nil :: any
-handler.instances = (nil :: any) :: Types.instances_Type
-handler.queueing = false
--- Bumped on every join and leave. A response carrying an old ticket belongs to a request the player already
--- cancelled, so it's ignored.
-handler.ticket = 0
-
---//Functions
-local function stopSearching()
-	handler.janitor:Cleanup()
-	handler.queueing = false
-	handler.instances.frames.in_queue.Visible = false
-end
-
--- Both loops go in the janitor so stopSearching ends them.
-local function startSearching(queueName: string)
-	local popout = handler.instances.frames.in_queue
-	local title = popout:FindFirstChild("Title") :: TextLabel?
-	local timer = popout:FindFirstChild("Timer") :: TextLabel?
-	local typeLabel = popout:FindFirstChild("Type") :: TextLabel?
-
-	if typeLabel then
-		typeLabel.Text = queueName
-	end
-	popout.Visible = true
-
-	local joinTime = os.clock()
-	handler.janitor:Add(task.spawn(function()
-		while timer do
-			local seconds = math.floor(os.clock() - joinTime)
-			timer.Text = string.format("%d:%02d", seconds // 60, seconds % 60)
-			task.wait(1)
-		end
-	end))
-	handler.janitor:Add(task.spawn(function()
-		local numDot = 1
-		while title do
-			title.Text = "Searching for players" .. string.rep(".", numDot)
-			numDot = numDot % 3 + 1
-			task.wait(0.5)
-		end
-	end))
-end
-
-function handler.init(janitor: any, instances: Types.instances_Type)
-	handler.janitor = janitor
-	handler.instances = instances
-end
-
-function handler.joinQueue(queueType: number, queueName: string)
-	if handler.queueing then
-		return
-	end
-	handler.queueing = true
-	handler.ticket += 1
-
-	local ticket = handler.ticket
-	startSearching(queueName)
-
-	-- Yields until matched, left or timed out.
-	local response: any = EnterQueuePacket:Fire(queueType)
-	-- Cancelled while waiting, leaveQueue already handled the UI.
-	if ticket ~= handler.ticket then
-		return
-	end
-	stopSearching()
-
-	if typeof(response) == "table" and response[1] == true then
-		NotificationHandler.push(NotificationConfig.messages.match_found)
-	else
-		NotificationHandler.push(NotificationConfig.messages.no_match)
-	end
-end
-
--- Hides the popout right away instead of waiting on the server.
-function handler.leaveQueue()
-	if not handler.queueing then
-		return
-	end
-	handler.ticket += 1
-	stopSearching()
-	LeaveQueuePacket:Fire()
-end
-
-return handler
--- ======================== END: ReplicatedStorage.Controllers.InterfaceController.Interfaces.RankedQueue.Handlers.QueueHandler ========================
-
--- ======================== START: ReplicatedStorage.Controllers.InterfaceController.Interfaces.RankedQueue.Handlers.NotificationHandler (ModuleScript) ========================
---!strict
---//Modules
-local NotificationConfig = require(script.Parent.Parent.Config.NotificationConfig)
-local Types = require(script.Parent.Parent.Types)
-
---//Variables
-local handler = {}
-handler.janitor = nil :: any
-handler.instances = (nil :: any) :: Types.instances_Type
-
---//Functions
-
-function handler.init(janitor: any, instances: Types.instances_Type)
-	handler.janitor = janitor
-	handler.instances = instances
-end
-
-function handler.push(message: string)
-	local frame = handler.instances.frames.match_found
-	local label = frame:FindFirstChild("Label") :: TextLabel?
-	if label then
-		label.Text = message
-	end
-	frame.Visible = true
-
-	-- Added under the "hide" index, so a new message cancels the previous hide timer instead of being hidden
-	-- early by it.
-	handler.janitor:Add(task.delay(NotificationConfig.notificationTimeout, function()
-		frame.Visible = false
-	end), nil, "hide")
-end
-
-return handler
--- ======================== END: ReplicatedStorage.Controllers.InterfaceController.Interfaces.RankedQueue.Handlers.NotificationHandler ========================
-
--- ======================== START: ReplicatedStorage.Controllers.InterfaceController.Interfaces.RankedQueue.Handlers.MonitoringHandler (ModuleScript) ========================
---!strict
---//Services
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-
---//Modules
-local MemoryCache = require(ReplicatedStorage.Controllers.MemoryCache)
-local MonitoringConfig = require(script.Parent.Parent.Config.MonitoringConfig)
-local Types = require(script.Parent.Parent.Types)
-
---//Variables
--- Was Sample inside the old HUD script.
-local template = ReplicatedStorage:WaitForChild("Storage"):WaitForChild("UserInterface"):WaitForChild("QueueEntry") :: Frame
-local handler = {}
-handler.janitor = nil :: any
-handler.instances = (nil :: any) :: Types.instances_Type
-handler.rows = {} :: { [string]: Frame }
-handler.entries = {} :: { [string]: Types.entry_Type }
-handler.filterText = ""
-
---//Functions
-local function fetchProperty(instance: Instance): string?
-	if instance:IsA("TextLabel") or instance:IsA("TextButton") then
-		return "Text"
-	elseif instance:IsA("ImageLabel") or instance:IsA("ImageButton") then
-		return "Image"
-	elseif instance:IsA("ValueBase") then
-		return "Value"
-	end
-	return nil
-end
-
-local function applyRendermap(entry: Types.entry_Type, row: Frame, static: boolean)
-	for name, rendermap in pairs(MonitoringConfig.getRendermap().queue) do
-		if rendermap.static ~= static then
-			continue
-		end
-
-		local instance = row:FindFirstChild(name, true)
-		local property = instance and fetchProperty(instance)
-		if instance and property then
-			(instance :: any)[property] = rendermap.method(entry)
-		end
-	end
-end
-
--- Plain find, so symbols typed in the search box aren't read as patterns.
-local function isVisible(row: Frame): boolean
-	if handler.filterText == "" then
-		return true
-	end
-	for _, name in pairs({ "Username", "UserID" }) do
-		local label = row:FindFirstChild(name) :: TextLabel?
-		if label and string.find(string.lower(label.Text), handler.filterText, 1, true) then
-			return true
-		end
-	end
-	return false
-end
-
--- Existing rows are reused and only joins and leaves change the list. Rebuilding every row on each update
--- would flicker and redo the name and thumbnail lookups.
-local function refresh(memory: { Types.entry_Type })
-	local list = handler.instances.frames.monitoring.scrolling_frame
-	local seen = {}
-
-	for _, entry in pairs(memory) do
-		seen[entry.key] = true
-		handler.entries[entry.key] = entry
-
-		local row = handler.rows[entry.key]
-		if not row then
-			local newRow = template:Clone()
-			newRow.Name = entry.key
-			newRow.LayoutOrder = entry.value.JoinTime
-			newRow.Parent = list
-			handler.rows[entry.key] = newRow
-			row = newRow
-			-- Spawned, the name and thumbnail calls yield.
-			task.spawn(applyRendermap, entry, newRow, true)
-		end
-		row.Visible = isVisible(row)
-	end
-
-	for key, row in pairs(handler.rows) do
-		if not seen[key] then
-			row:Destroy()
-			handler.rows[key] = nil
-			handler.entries[key] = nil
-		end
-	end
-end
-
-local function clearRows()
-	for _, row in pairs(handler.rows) do
-		row:Destroy()
-	end
-	table.clear(handler.rows)
-	table.clear(handler.entries)
-end
-
-function handler.init(janitor: any, instances: Types.instances_Type)
-	handler.janitor = janitor
-	handler.instances = instances
-	instances.frames.monitoring.scrolling_frame.AutomaticCanvasSize = Enum.AutomaticSize.Y
-end
-
--- Everything goes in the janitor, so closing the menu stops the updates and clears the rows.
-function handler.render()
-	local memoryCache = MemoryCache.getInstance()
-
-	handler.janitor:Cleanup()
-	handler.instances.frames.monitoring.menu.Visible = true
-
-	handler.janitor:Add(memoryCache:onMemoryUpdate("Queue"):Connect(refresh))
-	refresh(memoryCache:getReplica("Queue") or {})
-
-	handler.janitor:Add(task.spawn(function()
-		while true do
-			for key, row in pairs(handler.rows) do
-				applyRendermap(handler.entries[key], row, false)
-			end
-			task.wait(1)
-		end
-	end))
-	-- true: the function itself is the cleanup.
-	handler.janitor:Add(clearRows, true)
-end
-
-function handler.unrender()
-	handler.instances.frames.monitoring.menu.Visible = false
-	handler.janitor:Cleanup()
-end
-
-function handler.filter(text: string)
-	handler.filterText = string.lower(text)
-	for _, row in pairs(handler.rows) do
-		row.Visible = isVisible(row)
-	end
-end
-
-return handler
--- ======================== END: ReplicatedStorage.Controllers.InterfaceController.Interfaces.RankedQueue.Handlers.MonitoringHandler ========================

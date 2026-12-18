@@ -12,6 +12,7 @@ local MemoryStoreService = game:GetService("MemoryStoreService")
 local Promise = require(ReplicatedStorage.Packages.Promise) :: any
 local DataComponent = require(ServerScriptService.Components.DataComponent)
 local Glicko2 = require(ServerScriptService.Common.Glicko2)
+local retry = require(ServerScriptService.Common.Retry)
 local MemoryManager = require(ServerScriptService.Services.MemoryManager)
 local PacketInfo = require(ReplicatedStorage.Shared.PacketInfo)
 local MemoryConfig = require(ReplicatedStorage.Shared.MemoryConfig)
@@ -43,6 +44,7 @@ export type memoryEntry_Type = {
 export type matchPlayer_Type = {
 	ID: number,
 	Info: entry_Type,
+	Team: number,
 }
 type bucket_Type = {
 	regions: { [string]: { memoryEntry_Type } },
@@ -56,32 +58,22 @@ export type class_Type = {
 export type handler_Type = typeof(setmetatable({} :: class_Type, handler))
 
 --//Functions
-local function safeUpdate(map: MemoryManager.map_Type, key: number | string, transform: (any) -> any, expiration: number): any
-	for i = 1, MemoryConfig.Queue.max_retries do
-		local success, result = pcall(function(): any
-			return map:UpdateAsync(key, transform, expiration)
-		end)
-		if success then
-			return result
-		end
-		warn(`UpdateAsync attempt {i} failed:`, result)
-		task.wait(0.5 * i)
-	end
-	return nil
+local function safeUpdate(
+	map: MemoryManager.map_Type,
+	key: number | string,
+	transform: (any) -> any,
+	expiration: number
+): any
+	return retry("UpdateAsync", MemoryConfig.Queue.max_retries, function(): any
+		return map:UpdateAsync(key, transform, expiration)
+	end)
 end
 
 local function safeRemove(map: MemoryManager.map_Type, key: number | string): boolean
-	for i = 1, MemoryConfig.Queue.max_retries do
-		local success, result = pcall(function()
-			map:RemoveAsync(key)
-		end)
-		if success then
-			return true
-		end
-		warn(`RemoveAsync attempt {i} failed:`, result)
-		task.wait(0.5 * i)
-	end
-	return false
+	return retry("RemoveAsync", MemoryConfig.Queue.max_retries, function(): boolean
+		map:RemoveAsync(key)
+		return true
+	end) or false
 end
 
 local function claimMatchmaking(): boolean
@@ -123,7 +115,13 @@ local function getMatchWindow(playerData: entry_Type): number
 	return math.min(size, window.max)
 end
 
-local function splitTeams(players: { memoryEntry_Type }): ({ Glicko2.rating_Type }, { Glicko2.rating_Type })
+local function getTeam(index: number): number
+	return if index % 4 == 1 or index % 4 == 0 then 1 else 2
+end
+
+local function splitTeams(
+	players: { memoryEntry_Type }
+): ({ Glicko2.rating_Type }, { Glicko2.rating_Type })
 	local teamA: { Glicko2.rating_Type }, teamB: { Glicko2.rating_Type } = {}, {}
 	for i, player in ipairs(players) do
 		local rating = {
@@ -131,7 +129,7 @@ local function splitTeams(players: { memoryEntry_Type }): ({ Glicko2.rating_Type
 			RD = player.value.RD,
 			Volatility = player.value.Volatility,
 		}
-		if i % 4 == 1 or i % 4 == 0 then
+		if getTeam(i) == 1 then
 			table.insert(teamA, rating)
 		else
 			table.insert(teamB, rating)
@@ -170,7 +168,12 @@ local function hasWaited(players: { memoryEntry_Type }, seconds: number): boolea
 	return false
 end
 
-local function findGroups(pool: { memoryEntry_Type }, size: number, matched: { [string]: boolean }, check: ({ memoryEntry_Type }) -> boolean): { { memoryEntry_Type } }
+local function findGroups(
+	pool: { memoryEntry_Type },
+	size: number,
+	matched: { [string]: boolean },
+	check: ({ memoryEntry_Type }) -> boolean
+): { { memoryEntry_Type } }
 	local groups = {}
 	table.sort(pool, function(a: memoryEntry_Type, b: memoryEntry_Type): boolean
 		return a.value.Rating < b.value.Rating
@@ -246,16 +249,26 @@ function handler.init(self: handler_Type)
 				end
 			end
 
-			local crossRegion = findGroups(bucket.everyone, size, matched, function(group: { memoryEntry_Type }): boolean
-				return hasWaited(group, timeouts.non_region) and isGoodMatch(group)
-			end)
+			local crossRegion = findGroups(
+				bucket.everyone,
+				size,
+				matched,
+				function(group: { memoryEntry_Type }): boolean
+					return hasWaited(group, timeouts.non_region) and isGoodMatch(group)
+				end
+			)
 			for _, group in pairs(crossRegion) do
 				table.insert(groups, group)
 			end
 
-			local ratingOnly = findGroups(bucket.everyone, size, matched, function(group: { memoryEntry_Type }): boolean
-				return hasWaited(group, timeouts.rating_only)
-			end)
+			local ratingOnly = findGroups(
+				bucket.everyone,
+				size,
+				matched,
+				function(group: { memoryEntry_Type }): boolean
+					return hasWaited(group, timeouts.rating_only)
+				end
+			)
 			for _, group in pairs(ratingOnly) do
 				table.insert(groups, group)
 			end
@@ -263,10 +276,11 @@ function handler.init(self: handler_Type)
 
 		for _, group in pairs(groups) do
 			local info: { matchPlayer_Type } = {}
-			for _, entry in pairs(group) do
+			for i, entry in ipairs(group) do
 				table.insert(info, {
 					ID = tonumber(entry.key) :: number,
 					Info = entry.value,
+					Team = getTeam(i),
 				})
 			end
 
@@ -282,9 +296,15 @@ function handler.init(self: handler_Type)
 
 				for _, player in pairs(info) do
 					local remaining = timeouts.default - (os.time() - player.Info.JoinTime)
-					local requeued = remaining > 0 and safeUpdate(self.map, player.ID, function(current: entry_Type?): entry_Type?
-						return current or player.Info
-					end, remaining)
+					local requeued = remaining > 0
+						and safeUpdate(
+							self.map,
+							player.ID,
+							function(current: entry_Type?): entry_Type?
+								return current or player.Info
+							end,
+							remaining
+						)
 					if not requeued then
 						local signal = matchmaker:fetchSignal(player.ID)
 						if signal then
@@ -321,9 +341,14 @@ function handler.init(self: handler_Type)
 
 		local onMatchFound = matchmaker:registerPlayer(player.UserId)
 		local success, result = Promise.new(function(resolve: (any) -> (), reject: (any) -> ())
-			local addedToQueue = safeUpdate(self.map, player.UserId, function(current: entry_Type?): entry_Type?
-				return current or memoryTemplate
-			end, timeouts.default)
+			local addedToQueue = safeUpdate(
+				self.map,
+				player.UserId,
+				function(current: entry_Type?): entry_Type?
+					return current or memoryTemplate
+				end,
+				timeouts.default
+			)
 
 			if not addedToQueue then
 				reject("Failed to join the queue")

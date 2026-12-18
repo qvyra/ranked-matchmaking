@@ -11,6 +11,9 @@ local RunService = game:GetService("RunService")
 --//Modules
 local Signal = require(ReplicatedStorage.Packages.Signal) :: any
 local MemoryManager = require(ServerScriptService.Services.MemoryManager)
+local DataComponent = require(ServerScriptService.Components.DataComponent)
+local Glicko2 = require(ServerScriptService.Common.Glicko2)
+local retry = require(ServerScriptService.Common.Retry)
 local MemoryConfig = require(ReplicatedStorage.Shared.MemoryConfig)
 local Queue = require(script.Parent.Queue)
 
@@ -29,6 +32,7 @@ export type match_Type = {
 	},
 	ReservedCode: string?,
 	EntryTime: number,
+	Result: number,
 }
 export type class_Type = {
 	manager: any,
@@ -39,46 +43,73 @@ export type class_Type = {
 export type handler_Type = typeof(setmetatable({} :: class_Type, handler))
 
 --//Functions
-local function safeUpdate(map: MemoryManager.map_Type, key: number | string, transform: (any) -> any, expiration: number): any
-	for i = 1, MemoryConfig.Matchmaking.max_retries do
-		local success, result = pcall(function(): any
-			return map:UpdateAsync(key, transform, expiration)
-		end)
-		if success then
-			return result
-		end
-		warn(`UpdateAsync attempt {i} failed:`, result)
-		task.wait(0.5 * i)
-	end
-	return nil
+local function safeUpdate(
+	map: MemoryManager.map_Type,
+	key: number | string,
+	transform: (any) -> any,
+	expiration: number
+): any
+	return retry("UpdateAsync", MemoryConfig.Matchmaking.max_retries, function(): any
+		return map:UpdateAsync(key, transform, expiration)
+	end)
 end
 
 local function safeRemove(map: MemoryManager.map_Type, key: number | string): boolean
-	for i = 1, MemoryConfig.Matchmaking.max_retries do
-		local success, result = pcall(function()
-			map:RemoveAsync(key)
-		end)
-		if success then
-			return true
-		end
-		warn(`RemoveAsync attempt {i} failed:`, result)
-		task.wait(0.5 * i)
-	end
-	return false
+	return retry("RemoveAsync", MemoryConfig.Matchmaking.max_retries, function(): boolean
+		map:RemoveAsync(key)
+		return true
+	end) or false
 end
 
 local function reserveServer(): string?
-	for i = 1, MemoryConfig.Matchmaking.max_retries do
-		local success, result = pcall(function(): string
-			return TeleportService:ReserveServerAsync(MemoryConfig.Matchmaking.teleport_place_id)
-		end)
-		if success then
-			return result
+	return retry("ReserveServerAsync", MemoryConfig.Matchmaking.max_retries, function(): string
+		return TeleportService:ReserveServerAsync(MemoryConfig.Matchmaking.teleport_place_id)
+	end)
+end
+
+local function splitTeams(
+	players: { Queue.matchPlayer_Type }
+): ({ Queue.matchPlayer_Type }, { Queue.matchPlayer_Type })
+	local teamA, teamB = {}, {}
+	for _, player in pairs(players) do
+		if player.Team == 1 then
+			table.insert(teamA, player)
+		else
+			table.insert(teamB, player)
 		end
-		warn(`ReserveServerAsync attempt {i} failed:`, result)
-		task.wait(0.5 * i)
 	end
-	return nil
+	return teamA, teamB
+end
+
+local function getRatings(team: { Queue.matchPlayer_Type }): { Glicko2.rating_Type }
+	local ratings = {}
+	for i, player in pairs(team) do
+		ratings[i] = {
+			Rating = player.Info.Rating,
+			RD = player.Info.RD,
+			Volatility = player.Info.Volatility,
+		}
+	end
+	return ratings
+end
+
+local function saveRatings(team: { Queue.matchPlayer_Type }, ratings: { Glicko2.rating_Type })
+	for i, player in pairs(team) do
+		local playerInstance = Players:GetPlayerByUserId(player.ID)
+		local playerData = playerInstance and DataComponent.getInstance(playerInstance)
+		if playerData then
+			playerData:set("Rating", ratings[i].Rating)
+			playerData:set("RD", ratings[i].RD)
+			playerData:set("Volatility", ratings[i].Volatility)
+		end
+	end
+end
+
+local function applyResult(match: match_Type)
+	local teamA, teamB = splitTeams(match.Players)
+	local newA, newB = Glicko2.updateTeams(getRatings(teamA), getRatings(teamB), match.Result)
+	saveRatings(teamA, newA)
+	saveRatings(teamB, newB)
 end
 
 local function teleportPlayer(player: Player, reservedCode: string): boolean
@@ -86,7 +117,11 @@ local function teleportPlayer(player: Player, reservedCode: string): boolean
 	options.ReservedServerAccessCode = reservedCode
 
 	local success, result = pcall(function()
-		return TeleportService:TeleportAsync(MemoryConfig.Matchmaking.teleport_place_id, { player }, options)
+		return TeleportService:TeleportAsync(
+			MemoryConfig.Matchmaking.teleport_place_id,
+			{ player },
+			options
+		)
 	end)
 	if not success then
 		warn(`Teleport failed for {player.UserId}:`, result)
@@ -112,7 +147,8 @@ function handler.init(self: handler_Type)
 		local live = {}
 		for _, entry in pairs(memory) do
 			local key, match = entry.key, entry.value
-			local remaining = math.max(1, MemoryConfig.Matchmaking.timeout - (os.time() - match.EntryTime))
+			local remaining =
+				math.max(1, MemoryConfig.Matchmaking.timeout - (os.time() - match.EntryTime))
 
 			if match.Completion.Teleported >= match.Completion.PlayerCount then
 				safeRemove(self.map, key)
@@ -124,6 +160,7 @@ function handler.init(self: handler_Type)
 				continue
 			end
 			self.notified[key] = true
+			applyResult(match)
 
 			for _, player in pairs(match.Players) do
 				local playerInstance = Players:GetPlayerByUserId(player.ID)
@@ -176,6 +213,9 @@ function handler.matchPlayers(self: handler_Type, players: { Queue.matchPlayer_T
 	end
 	table.sort(ids)
 
+	local teamA, teamB = splitTeams(players)
+	local chance = Glicko2.winChance(getRatings(teamA), getRatings(teamB))
+
 	local memoryTemplate: match_Type = {
 		Players = players,
 		Completion = {
@@ -184,6 +224,7 @@ function handler.matchPlayers(self: handler_Type, players: { Queue.matchPlayer_T
 		},
 		ReservedCode = reservedCode,
 		EntryTime = os.time(),
+		Result = if math.random() < chance then 1 else 0,
 	}
 	local key = `{table.concat(ids, "_")}_{memoryTemplate.EntryTime}`
 	return safeUpdate(self.map, key, function(current: match_Type?): match_Type?
