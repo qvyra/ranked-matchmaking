@@ -1,0 +1,12 @@
+# Project place file
+/Match making glicko system (outdated).rbxlx
+
+# Roblox Studio lock files
+/*.rbxlx.lock
+/*.rbxl.lock
+
+*.rbxl
+*.rbxlx
+*.rbxl.lock
+
+sourcemap.json
